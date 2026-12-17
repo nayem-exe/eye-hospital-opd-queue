@@ -49,6 +49,9 @@ def cancel_appointment(appointment_id: int) -> AppointmentOut:
     response_model=QueueTokenOut,
     status_code=status.HTTP_201_CREATED,
 )
-def checkin_appointment(appointment_id: int) -> QueueTokenOut:
-    """Check in a booked appointment into today's live priority queue."""
-    return queue_service.checkin_appointment(appointment_id)
+def checkin_appointment(
+    appointment_id: int,
+    skip_optometry: bool = Query(default=False, description="Fast-track directly to Doctor without Optometry workup"),
+) -> QueueTokenOut:
+    """Check in a booked appointment into Stage 1 Optometry (or Stage 2 Doctor)."""
+    return queue_service.checkin_appointment(appointment_id, skip_optometry=skip_optometry)

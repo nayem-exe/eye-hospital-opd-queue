@@ -1,17 +1,22 @@
 import React, { useState } from "react";
 import { Tv, Volume2, Users, Clock } from "lucide-react";
-import { PriorityBadges } from "./PriorityBadge";
+import { PriorityBadges, StageBadge } from "./PriorityBadge";
 
 export default function WaitingRoomBoardTab({ doctors, board }) {
   const [departmentFilter, setDepartmentFilter] = useState("");
+  const [stageFilter, setStageFilter] = useState("");
 
   const departments = Array.from(new Set(doctors.map((d) => d.department)));
 
   const calling = (board?.calling || []).filter(
-    (t) => !departmentFilter || t.department === departmentFilter
+    (t) =>
+      (!departmentFilter || t.department === departmentFilter) &&
+      (!stageFilter || t.queue_stage === stageFilter)
   );
   const waiting = (board?.waiting || []).filter(
-    (t) => !departmentFilter || t.department === departmentFilter
+    (t) =>
+      (!departmentFilter || t.department === departmentFilter) &&
+      (!stageFilter || t.queue_stage === stageFilter)
   );
 
   return (
@@ -27,36 +32,57 @@ export default function WaitingRoomBoardTab({ doctors, board }) {
               VisionCare Eye Hospital — Waiting-Room Display
             </h2>
             <p className="text-xs text-slate-400">
-              Auto-refreshes every 5 seconds · Priority: Ocular Emergency → Appointment / Senior (60+) → Walk-In
+              Auto-refreshes every 5s · Stage 1: Optometry Workup → Stage 2: Specialist Doctor
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {[
+            { id: "", label: "All Stages" },
+            { id: "OPTOMETRY", label: "Stage 1 · Optometry" },
+            { id: "DOCTOR", label: "Stage 2 · Doctors" },
+          ].map((st) => (
+            <button
+              key={st.id || "all-stages"}
+              onClick={() => setStageFilter(st.id)}
+              className={`rounded-full px-3 py-1.5 text-xs font-bold transition ${
+                stageFilter === st.id
+                  ? "bg-violet-500 text-white"
+                  : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+              }`}
+            >
+              {st.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Clinic Filter Pills */}
+      <div className="mb-5 flex flex-wrap gap-2">
+        <button
+          onClick={() => setDepartmentFilter("")}
+          className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+            departmentFilter === ""
+              ? "bg-sky-500 text-white"
+              : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+          }`}
+        >
+          All Clinics
+        </button>
+        {departments.map((dept) => (
           <button
-            onClick={() => setDepartmentFilter("")}
+            key={dept}
+            onClick={() => setDepartmentFilter(dept)}
             className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
-              departmentFilter === ""
+              departmentFilter === dept
                 ? "bg-sky-500 text-white"
                 : "bg-slate-800 text-slate-300 hover:bg-slate-700"
             }`}
           >
-            All Clinics
+            {dept}
           </button>
-          {departments.map((dept) => (
-            <button
-              key={dept}
-              onClick={() => setDepartmentFilter(dept)}
-              className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
-                departmentFilter === dept
-                  ? "bg-sky-500 text-white"
-                  : "bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              {dept}
-            </button>
-          ))}
-        </div>
+        ))}
       </div>
 
       {/* Summary Strip */}
@@ -113,7 +139,13 @@ export default function WaitingRoomBoardTab({ doctors, board }) {
                 <p className="text-xs text-slate-300">
                   {tok.doctor_name} · {tok.department}
                 </p>
-                <div className="mt-3">
+                {tok.queue_stage === "OPTOMETRY" && tok.target_doctor_name && (
+                  <p className="mt-1 text-xs font-semibold text-violet-300">
+                    Then → {tok.target_doctor_name} ({tok.target_room_number})
+                  </p>
+                )}
+                <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                  <StageBadge stage={tok.queue_stage} dark />
                   <PriorityBadges
                     visitType={tok.visit_type}
                     isSenior={tok.is_senior}
@@ -155,11 +187,15 @@ export default function WaitingRoomBoardTab({ doctors, board }) {
                       <p className="text-sm font-bold text-slate-100">{tok.patient_name}</p>
                       <p className="text-xs text-slate-400">
                         {tok.doctor_name} · {tok.room_number}
+                        {tok.queue_stage === "OPTOMETRY" && tok.target_doctor_name
+                          ? ` · Next → ${tok.target_doctor_name}`
+                          : ""}
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StageBadge stage={tok.queue_stage} dark />
                     <PriorityBadges
                       visitType={tok.visit_type}
                       isSenior={tok.is_senior}

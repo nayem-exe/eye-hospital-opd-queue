@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Calendar, Clock, Search, CheckCircle2, AlertCircle } from "lucide-react";
 import { api } from "../api";
-import { PriorityBadges, StatusBadge } from "./PriorityBadge";
+import { PriorityBadges, StageBadge, StatusBadge } from "./PriorityBadge";
 
 const TIME_SLOTS = [
   "09:00:00",
@@ -129,6 +129,12 @@ export default function PatientBookingTab({ doctors, onDataChanged }) {
             </p>
           </div>
           <Calendar className="h-5 w-5 text-sky-600" />
+        </div>
+
+        <div className="mb-5 rounded-xl border border-sky-100 bg-sky-50/70 px-4 py-3 text-xs text-sky-900">
+          <span className="font-bold">Two-Stage Eye OPD Flow:</span> Specialist visits begin at{" "}
+          <strong>Stage 1 (Optometry &amp; Vision/IOP Workup)</strong> and automatically move into{" "}
+          <strong>Stage 2 (Specialist Doctor Queue)</strong> once pre-screening finishes.
         </div>
 
         {error && (
@@ -375,13 +381,21 @@ export default function PatientBookingTab({ doctors, onDataChanged }) {
               ) : (
                 lookupResults.map((tok) => (
                   <div key={tok.id} className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-lg font-extrabold text-slate-900">{tok.token_code}</span>
-                      <StatusBadge status={tok.status} />
+                      <div className="flex items-center gap-1.5">
+                        <StageBadge stage={tok.queue_stage} />
+                        <StatusBadge status={tok.status} />
+                      </div>
                     </div>
                     <p className="mt-1 text-sm font-medium text-slate-700">
                       {tok.doctor_name} · {tok.room_number}
                     </p>
+                    {tok.queue_stage === "OPTOMETRY" && tok.target_doctor_name && (
+                      <p className="mt-0.5 text-xs text-violet-700 font-medium">
+                        Next after Optometry → {tok.target_doctor_name} ({tok.target_room_number})
+                      </p>
+                    )}
                     <div className="mt-2">
                       <PriorityBadges
                         visitType={tok.visit_type}

@@ -2,7 +2,7 @@
 
 A full-stack **Eye Hospital Appointment & Ophthalmology Outpatient Department (OPD) Queue System** built with **FastAPI**, **Pydantic v2**, **raw parameterized MySQL 8.x SQL (`mysql-connector-python`)**, **uv**, and **React (Vite + Tailwind CSS)**.
 
-Tailored for real eye hospital operations—covering sub-specialty ophthalmology clinics (**Cataract**, **Retina**, **Glaucoma**, **Cornea & LASIK**, **Pediatric Eye & Squint**, and **Optometry & Refraction**), affected-eye triage tagging (`OD` / `OS` / `OU`), ocular emergency priority jumps, and **pupil-dilation hold & re-queue** workflows.
+Tailored for real eye hospital operations—covering a **two-stage OPD queue** (**Stage 1: Optometry Workup** → **Stage 2: Specialist Ophthalmologist Consultation**), sub-specialty clinics (**Cataract**, **Retina**, **Glaucoma**, **Cornea & LASIK**, **Pediatric Eye & Squint**, and **Optometry & Refraction**), affected-eye triage tagging (`OD` / `OS` / `OU`), ocular emergency fast-tracking, and **pupil-dilation hold & re-queue** workflows.
 
 Designed to demonstrate strong backend engineering fundamentals: explicit SQL transactions, pessimistic row locking (`SELECT ... FOR UPDATE`), MySQL 8.x generated-column uniqueness guards, composite indexes, finite-state transitions, and clean layered architecture without ORM magic.
 
@@ -160,11 +160,12 @@ RUN_MYSQL_TESTS=1 DB_NAME=hospital_opd_test uv run pytest -v
 
 ## Eye Hospital Domain Workflows & Enhancements Beyond the Base Spec
 
-### Eye Hospital Sub-Specialties & Triage Seeded
+### Eye Hospital Sub-Specialties & Two-Stage Queue Flow
 - **Clinics:** Cataract & Anterior Segment (`CAT`), Retina & Vitreous (`RET`), Glaucoma Clinic (`GLC`), Cornea & LASIK (`COR`), Pediatric Ophthalmology & Squint (`PED`), and Optometry & Refraction (`OPT`).
+- **Two-Stage Queue (`OPTOMETRY -> DOCTOR`):** Patients visiting a specialist Ophthalmologist enter **Stage 1 (`OPTOMETRY`)** first (load-balanced across available Optometrists). When Optometry completes the workup (passing VA/IOP notes), the backend transactionally issues their **Stage 2 (`DOCTOR`)** queue token (`CAT-001`, `RET-001`, etc.) linked via `parent_token_id`.
 - **Affected-Eye Tagging (`OD` / `OS` / `OU`):** Patient Booking and Reception Triage include quick-select laterality buttons and common eye-complaint presets.
-- **Pupil Dilation Hold & Re-Queue:** Doctors can click **Hold for Dilation** (transitions `CALLING -> SKIPPED` with dilation notes), and Reception can one-click **Re-queue** (`SKIPPED -> WAITING`) once the patient's pupils are dilated (~20 mins).
-- **Ocular Emergency Override:** Retinal detachment / chemical splash / acute trauma (`EMERGENCY`, Priority `P1`) bypasses `daily_capacity` and jumps ahead of routine walk-ins (`P3`) and appointments/seniors (`P2`).
+- **Pupil Dilation Hold & Re-Queue:** Optometrists/Doctors can click **Hold for Dilation** (`CALLING -> SKIPPED` with dilation notes), and Reception can one-click **Re-queue** (`SKIPPED -> WAITING`) once pupils are dilated (~20 mins).
+- **Ocular Emergency Fast-Track:** Retinal detachment / chemical splash / acute trauma (`EMERGENCY`, Priority `P1`) bypasses `daily_capacity` and Stage 1 Optometry so critical patients go straight to the Specialist Doctor.
 
 ### Implemented Engineering Enhancements (Missing from Base Spec)
 - **Atomic Daily Counter Table (`daily_token_counters`):** Computing `MAX(token_number) + 1` directly on `queue_tokens` suffers from race conditions under concurrent check-ins; a dedicated counter table locked with `FOR UPDATE` prevents `Duplicate entry` failures.

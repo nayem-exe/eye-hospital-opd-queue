@@ -1,4 +1,4 @@
-"""Pydantic v2 request and response schemas for Hospital OPD Queue System."""
+"""Pydantic v2 request and response schemas for VisionCare Eye Hospital OPD Queue System."""
 
 from datetime import date, datetime, time
 from enum import Enum
@@ -12,6 +12,16 @@ class Gender(str, Enum):
     MALE = "MALE"
     FEMALE = "FEMALE"
     OTHER = "OTHER"
+
+
+class DoctorRole(str, Enum):
+    OPHTHALMOLOGIST = "OPHTHALMOLOGIST"
+    OPTOMETRIST = "OPTOMETRIST"
+
+
+class QueueStage(str, Enum):
+    OPTOMETRY = "OPTOMETRY"
+    DOCTOR = "DOCTOR"
 
 
 class VisitType(str, Enum):
@@ -45,6 +55,7 @@ def normalize_phone(raw_phone: str) -> str:
 class DoctorOut(BaseModel):
     id: int
     name: str
+    role: DoctorRole = DoctorRole.OPHTHALMOLOGIST
     department: str
     dept_code: str
     room_number: str
@@ -119,6 +130,8 @@ class QueueTokenCreate(PatientPayload):
     doctor_id: int = Field(..., gt=0)
     visit_type: VisitType = VisitType.WALK_IN
     notes: Optional[str] = Field(default=None, max_length=255)
+    optometrist_id: Optional[int] = Field(default=None, gt=0)
+    skip_optometry: bool = False
 
     @field_validator("notes")
     @classmethod
@@ -140,11 +153,18 @@ class QueueTokenOut(BaseModel):
     dept_code: str
     token_number: int
     token_code: str
+    queue_stage: QueueStage = QueueStage.DOCTOR
     doctor_id: int
     doctor_name: str
+    doctor_role: DoctorRole = DoctorRole.OPHTHALMOLOGIST
     department: str
     room_number: str
     avg_consult_mins: int
+    target_doctor_id: Optional[int] = None
+    target_doctor_name: Optional[str] = None
+    target_department: Optional[str] = None
+    target_room_number: Optional[str] = None
+    parent_token_id: Optional[int] = None
     patient_id: int
     patient_name: str
     patient_phone: str
@@ -160,13 +180,16 @@ class QueueTokenOut(BaseModel):
     created_at: datetime
     patients_ahead: Optional[int] = None
     estimated_wait_mins: Optional[int] = None
+    forwarded_token: Optional["QueueTokenOut"] = None
 
 
 class CallNextResponse(BaseModel):
     doctor_id: int
     doctor_name: str
+    doctor_role: DoctorRole = DoctorRole.OPHTHALMOLOGIST
     room_number: str
     completed_token: Optional[QueueTokenOut] = None
+    forwarded_token: Optional[QueueTokenOut] = None
     called_token: Optional[QueueTokenOut] = None
     remaining_waiting: int
     message: str

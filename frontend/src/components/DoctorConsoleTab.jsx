@@ -1,17 +1,21 @@
 import React, { useState } from "react";
-import { Eye, Megaphone, CheckCircle, SkipForward, Power, AlertCircle, Droplets } from "lucide-react";
+import { Eye, Megaphone, CheckCircle, SkipForward, Power, AlertCircle, Droplets, ArrowRight } from "lucide-react";
 import { api } from "../api";
-import { PriorityBadges, StatusBadge } from "./PriorityBadge";
+import { PriorityBadges, StageBadge, StatusBadge } from "./PriorityBadge";
 
 export default function DoctorConsoleTab({ doctors, board, onDataChanged }) {
   const [selectedDoctorId, setSelectedDoctorId] = useState(
     doctors[0]?.id ? String(doctors[0].id) : ""
   );
   const [feedback, setFeedback] = useState({ type: "", message: "" });
+  const [workupNotes, setWorkupNotes] = useState("");
   const [busy, setBusy] = useState(false);
 
   const activeDocId = Number(selectedDoctorId || doctors[0]?.id || 0);
   const activeDoctor = doctors.find((d) => d.id === activeDocId);
+  const isOptometrist = activeDoctor?.role === "OPTOMETRIST";
+  const optometrists = doctors.filter((d) => d.role === "OPTOMETRIST");
+  const specialists = doctors.filter((d) => d.role !== "OPTOMETRIST");
 
   const currentCalling = (board?.calling || []).find((t) => t.doctor_id === activeDocId);
   const doctorWaiting = (board?.waiting || []).filter((t) => t.doctor_id === activeDocId);
@@ -36,10 +40,14 @@ export default function DoctorConsoleTab({ doctors, board, onDataChanged }) {
     setFeedback({ type: "", message: "" });
     try {
       const tok = await api.updateTokenStatus(tokenId, status, notes);
+      const forwardMsg = tok.forwarded_token
+        ? ` Auto-queued to ${tok.forwarded_token.doctor_name} (${tok.forwarded_token.room_number}) as ${tok.forwarded_token.token_code}.`
+        : "";
       setFeedback({
         type: "success",
-        message: `Token ${tok.token_code} marked as ${tok.status}${notes ? ` (${notes})` : ""}.`,
+        message: `Token ${tok.token_code} marked as ${tok.status}.${forwardMsg}`,
       });
+      if (status === "COMPLETED") setWorkupNotes("");
       onDataChanged?.();
     } catch (err) {
       setFeedback({ type: "error", message: err.message });
@@ -86,11 +94,24 @@ export default function DoctorConsoleTab({ doctors, board, onDataChanged }) {
               onChange={(e) => setSelectedDoctorId(e.target.value)}
               className="mt-0.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-bold text-slate-900 focus:border-sky-500 focus:outline-none"
             >
-              {doctors.map((doc) => (
-                <option key={doc.id} value={doc.id}>
-                  {doc.name} — {doc.department} ({doc.room_number})
-                </option>
-              ))}
+              {optometrists.length > 0 && (
+                <optgroup label="Stage 1 · Optometry & Refraction">
+                  {optometrists.map((doc) => (
+                    <option key={doc.id} value={doc.id}>
+                      {doc.name} — {doc.room_number} ({doc.waiting_count} waiting)
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {specialists.length > 0 && (
+                <optgroup label="Stage 2 · Specialist Ophthalmologists">
+                  {specialists.map((doc) => (
+                    <option key={doc.id} value={doc.id}>
+                      {doc.name} — {doc.department} ({doc.room_number})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
           </div>
         </div>
@@ -172,7 +193,8 @@ export default function DoctorConsoleTab({ doctors, board, onDataChanged }) {
                 <StatusBadge status={currentCalling.status} />
               </div>
 
-              <div className="mt-3">
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <StageBadge stage={currentCalling.queue_stage} />
                 <PriorityBadges
                   visitType={currentCalling.visit_type}
                   isSenior={currentCalling.is_senior}
@@ -180,20 +202,50 @@ export default function DoctorConsoleTab({ doctors, board, onDataChanged }) {
                 />
               </div>
 
+              {currentCalling.queue_stage === "OPTOMETRY" && currentCalling.target_doctor_name && (
+                <div className="mt-3 flex items-center gap-1.5 rounded-lg bg-violet-100/80 px-3 py-2 text-xs font-semibold text-violet-900">
+                  <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                  Next Specialist: {currentCalling.target_doctor_name} ({currentCalling.target_room_number})
+                </div>
+              )}
+
               {currentCalling.notes && (
                 <p className="mt-3 rounded-lg bg-white/80 px-3 py-2 text-xs text-slate-600">
                   Note: {currentCalling.notes}
                 </p>
               )}
 
+              {isOptometrist && (
+                <div className="mt-3">
+                  <label className="mb-1 block text-[11px] font-bold uppercase tracking-wide text-slate-600">
+                    Optometry Workup Findings (passed to Doctor)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g., VA OD 6/9, OS 6/12, IOP 15 mmHg"
+                    value={workupNotes}
+                    onChange={(e) => setWorkupNotes(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-sky-500 focus:outline-none"
+                  />
+                </div>
+              )}
+
               <div className="mt-5 flex flex-wrap gap-2">
                 <button
                   disabled={busy}
-                  onClick={() => handleTokenAction(currentCalling.id, "COMPLETED")}
+                  onClick={() =>
+                    handleTokenAction(
+                      currentCalling.id,
+                      "COMPLETED",
+                      workupNotes.trim() || null
+                    )
+                  }
                   className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2.5 text-xs font-bold text-white hover:bg-emerald-700"
                 >
                   <CheckCircle className="h-4 w-4" />
-                  Mark Completed
+                  {currentCalling.queue_stage === "OPTOMETRY" && currentCalling.target_doctor_name
+                    ? "Send to Specialist Queue"
+                    : "Mark Completed"}
                 </button>
                 <button
                   disabled={busy}
@@ -261,12 +313,17 @@ export default function DoctorConsoleTab({ doctors, board, onDataChanged }) {
                         </span>
                         <span className="text-xs text-slate-500">({tok.patient_age}y)</span>
                       </div>
-                      <div className="mt-1">
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
                         <PriorityBadges
                           visitType={tok.visit_type}
                           isSenior={tok.is_senior}
                           priority={tok.priority}
                         />
+                        {tok.queue_stage === "OPTOMETRY" && tok.target_doctor_name && (
+                          <span className="rounded-full bg-violet-100 px-2 py-0.5 text-[11px] font-semibold text-violet-800">
+                            Then → {tok.target_doctor_name}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>

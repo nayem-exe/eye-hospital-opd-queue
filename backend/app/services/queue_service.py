@@ -1,4 +1,4 @@
-"""Core OPD queue, appointment, and doctor services using parameterized raw SQL."""
+"""Core Eye OPD queue, appointment, and two-stage Optometry -> Doctor workflow services."""
 
 from datetime import date, datetime, time, timedelta
 import secrets
@@ -20,8 +20,10 @@ from app.schemas import (
     BoardSummary,
     CallNextResponse,
     DoctorOut,
+    DoctorRole,
     Gender,
     QueueBoardResponse,
+    QueueStage,
     QueueTokenCreate,
     QueueTokenOut,
     TokenStatus,
@@ -76,6 +78,7 @@ def _row_to_token_out(
     *,
     patients_ahead: Optional[int] = None,
     estimated_wait_mins: Optional[int] = None,
+    forwarded_token: Optional[QueueTokenOut] = None,
 ) -> QueueTokenOut:
     return QueueTokenOut(
         id=row["id"],
@@ -83,11 +86,18 @@ def _row_to_token_out(
         dept_code=row["dept_code"],
         token_number=row["token_number"],
         token_code=row["token_code"],
+        queue_stage=QueueStage(row.get("queue_stage", QueueStage.DOCTOR.value)),
         doctor_id=row["doctor_id"],
         doctor_name=row["doctor_name"],
+        doctor_role=DoctorRole(row.get("doctor_role", DoctorRole.OPHTHALMOLOGIST.value)),
         department=row["department"],
         room_number=row["room_number"],
         avg_consult_mins=row["avg_consult_mins"],
+        target_doctor_id=row.get("target_doctor_id"),
+        target_doctor_name=row.get("target_doctor_name"),
+        target_department=row.get("target_department"),
+        target_room_number=row.get("target_room_number"),
+        parent_token_id=row.get("parent_token_id"),
         patient_id=row["patient_id"],
         patient_name=row["patient_name"],
         patient_phone=row["patient_phone"],
@@ -103,6 +113,7 @@ def _row_to_token_out(
         created_at=row["created_at"],
         patients_ahead=patients_ahead,
         estimated_wait_mins=estimated_wait_mins,
+        forwarded_token=forwarded_token,
     )
 
 
@@ -188,12 +199,17 @@ def _fetch_token_by_id(cursor: Any, token_id: int) -> Optional[dict[str, Any]]:
         """
         SELECT
             t.id, t.queue_date, t.dept_code, t.token_number, t.token_code,
-            t.doctor_id, d.name AS doctor_name, d.department, d.room_number, d.avg_consult_mins,
+            t.queue_stage, t.doctor_id, d.name AS doctor_name, d.role AS doctor_role,
+            d.department, d.room_number, d.avg_consult_mins,
+            t.target_doctor_id, td.name AS target_doctor_name,
+            td.department AS target_department, td.room_number AS target_room_number,
+            t.parent_token_id,
             t.patient_id, p.full_name AS patient_name, p.phone AS patient_phone, p.age AS patient_age,
             t.appointment_id, t.visit_type, t.priority, t.is_senior, t.status, t.notes,
             t.called_at, t.completed_at, t.created_at
         FROM queue_tokens t
         INNER JOIN doctors d ON d.id = t.doctor_id
+        LEFT JOIN doctors td ON td.id = t.target_doctor_id
         INNER JOIN patients p ON p.id = t.patient_id
         WHERE t.id = %s
         """,
@@ -202,8 +218,143 @@ def _fetch_token_by_id(cursor: Any, token_id: int) -> Optional[dict[str, Any]]:
     return cursor.fetchone()
 
 
+def _pick_least_busy_optometrist(
+    cursor: Any,
+    queue_date: date,
+    optometrist_id: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """Select an available Optometrist for Stage 1 workup, load-balanced by active queue size."""
+    if optometrist_id is not None:
+        cursor.execute(
+            """
+            SELECT id, name, role, dept_code, room_number, is_available
+            FROM doctors
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (optometrist_id,),
+        )
+        optom = cursor.fetchone()
+        if not optom or optom["role"] != DoctorRole.OPTOMETRIST.value:
+            raise ResourceNotFoundError(f"Optometrist with id={optometrist_id} not found")
+        if not optom["is_available"]:
+            raise BusinessRuleViolationError(f"{optom['name']} is currently unavailable.")
+        return optom
+
+    cursor.execute(
+        """
+        SELECT
+            d.id, d.name, d.role, d.dept_code, d.room_number, d.is_available,
+            COALESCE(SUM(CASE WHEN qt.status IN ('WAITING', 'CALLING') THEN 1 ELSE 0 END), 0) AS active_load
+        FROM doctors d
+        LEFT JOIN queue_tokens qt
+            ON qt.doctor_id = d.id
+            AND qt.queue_date = %s
+        WHERE d.role = 'OPTOMETRIST'
+          AND d.is_available = TRUE
+        GROUP BY d.id, d.name, d.role, d.dept_code, d.room_number, d.is_available
+        ORDER BY active_load ASC, d.id ASC
+        LIMIT 1
+        """,
+        (queue_date,),
+    )
+    return cursor.fetchone()
+
+
+def _resolve_initial_stage(
+    cursor: Any,
+    *,
+    queue_date: date,
+    selected_doctor: dict[str, Any],
+    visit_type: VisitType,
+    skip_optometry: bool = False,
+    optometrist_id: Optional[int] = None,
+) -> tuple[QueueStage, dict[str, Any], Optional[int]]:
+    """Determine Stage 1 (OPTOMETRY) vs direct Stage 2 (DOCTOR) placement."""
+    if selected_doctor["role"] == DoctorRole.OPTOMETRIST.value:
+        return QueueStage.OPTOMETRY, selected_doctor, None
+
+    # Ocular emergencies or explicit fast-track go directly to the Ophthalmologist
+    if visit_type == VisitType.EMERGENCY or skip_optometry:
+        return QueueStage.DOCTOR, selected_doctor, int(selected_doctor["id"])
+
+    optometrist = _pick_least_busy_optometrist(cursor, queue_date, optometrist_id=optometrist_id)
+    if optometrist is not None:
+        return QueueStage.OPTOMETRY, optometrist, int(selected_doctor["id"])
+
+    # Graceful fallback if all Optometrists are off-duty
+    return QueueStage.DOCTOR, selected_doctor, int(selected_doctor["id"])
+
+
+def _forward_optometry_to_doctor(
+    cursor: Any,
+    stage1_row: dict[str, Any],
+) -> Optional[QueueTokenOut]:
+    """Automatically enqueue a completed Stage 1 Optometry patient into Stage 2 Doctor queue."""
+    if (
+        stage1_row["queue_stage"] != QueueStage.OPTOMETRY.value
+        or stage1_row["target_doctor_id"] is None
+    ):
+        return None
+
+    # Idempotency check: never create duplicate Stage 2 token for the same parent token
+    cursor.execute(
+        "SELECT id FROM queue_tokens WHERE parent_token_id = %s FOR UPDATE",
+        (stage1_row["id"],),
+    )
+    if cursor.fetchone():
+        return None
+
+    target_doc_id = int(stage1_row["target_doctor_id"])
+    cursor.execute(
+        "SELECT id, name, dept_code FROM doctors WHERE id = %s FOR UPDATE",
+        (target_doc_id,),
+    )
+    target_doc = cursor.fetchone()
+    if not target_doc:
+        return None
+
+    q_date = stage1_row["queue_date"]
+    token_number, token_code = _next_department_token_number(
+        cursor, q_date, target_doc["dept_code"]
+    )
+    prefix = f"[From Optometry {stage1_row['token_code']}]"
+    raw_notes = (stage1_row["notes"] or "").strip()
+    forwarded_notes = f"{prefix} {raw_notes}".strip()[:255] if raw_notes else prefix
+
+    cursor.execute(
+        """
+        INSERT INTO queue_tokens (
+            queue_date, dept_code, token_number, token_code,
+            queue_stage, doctor_id, target_doctor_id, parent_token_id,
+            patient_id, appointment_id,
+            visit_type, priority, is_senior, status, notes
+        )
+        VALUES (%s, %s, %s, %s, 'DOCTOR', %s, %s, %s, %s, %s, %s, %s, %s, 'WAITING', %s)
+        """,
+        (
+            q_date,
+            target_doc["dept_code"],
+            token_number,
+            token_code,
+            target_doc_id,
+            target_doc_id,
+            stage1_row["id"],
+            stage1_row["patient_id"],
+            stage1_row["appointment_id"],
+            stage1_row["visit_type"],
+            stage1_row["priority"],
+            bool(stage1_row["is_senior"]),
+            forwarded_notes,
+        ),
+    )
+    child_id = cursor.lastrowid
+    child_row = _fetch_token_by_id(cursor, child_id)
+    return _row_to_token_out(child_row)
+
+
 def list_doctors_with_live_counts(department: Optional[str] = None) -> list[DoctorOut]:
-    """Return doctors with today's live WAITING, CALLING, and COMPLETED counts via LEFT JOIN."""
+    """Return doctors & optometrists with today's live WAITING, CALLING, and COMPLETED counts."""
     today = date.today()
     params: list[Any] = [today]
     where_clause = ""
@@ -215,6 +366,7 @@ def list_doctors_with_live_counts(department: Optional[str] = None) -> list[Doct
         SELECT
             d.id,
             d.name,
+            d.role,
             d.department,
             d.dept_code,
             d.room_number,
@@ -230,9 +382,9 @@ def list_doctors_with_live_counts(department: Optional[str] = None) -> list[Doct
             AND qt.queue_date = %s
         {where_clause}
         GROUP BY
-            d.id, d.name, d.department, d.dept_code,
+            d.id, d.name, d.role, d.department, d.dept_code,
             d.room_number, d.avg_consult_mins, d.daily_capacity, d.is_available
-        ORDER BY d.department ASC, d.id ASC
+        ORDER BY d.role DESC, d.department ASC, d.id ASC
     """
     with db_cursor(dictionary=True, transactional=False) as cursor:
         cursor.execute(sql, tuple(params))
@@ -242,6 +394,7 @@ def list_doctors_with_live_counts(department: Optional[str] = None) -> list[Doct
         DoctorOut(
             id=row["id"],
             name=row["name"],
+            role=DoctorRole(row.get("role", DoctorRole.OPHTHALMOLOGIST.value)),
             department=row["department"],
             dept_code=row["dept_code"],
             room_number=row["room_number"],
@@ -257,7 +410,7 @@ def list_doctors_with_live_counts(department: Optional[str] = None) -> list[Doct
 
 
 def update_doctor_availability(doctor_id: int, is_available: bool) -> DoctorOut:
-    """Toggle a doctor's OPD availability flag."""
+    """Toggle a doctor's or optometrist's OPD availability flag."""
     with db_cursor(dictionary=True, transactional=True) as cursor:
         cursor.execute("SELECT id FROM doctors WHERE id = %s FOR UPDATE", (doctor_id,))
         if not cursor.fetchone():
@@ -323,7 +476,6 @@ def create_appointment(payload: AppointmentCreate) -> AppointmentOut:
             gender=payload.gender,
         )
 
-        # Explicit check before insert for clearer 409 messages
         slot_str = payload.slot_time.strftime("%H:%M:%S")
         cursor.execute(
             """
@@ -473,15 +625,15 @@ def cancel_appointment(appointment_id: int) -> AppointmentOut:
         return _row_to_appointment_out(cursor.fetchone())
 
 
-def checkin_appointment(appointment_id: int) -> QueueTokenOut:
-    """Check in a booked appointment and generate its priority queue token atomically."""
+def checkin_appointment(appointment_id: int, *, skip_optometry: bool = False) -> QueueTokenOut:
+    """Check in a booked appointment into Stage 1 Optometry (or Stage 2 Doctor if optometrist-only/skipped)."""
     today = date.today()
     with db_cursor(dictionary=True, transactional=True) as cursor:
         cursor.execute(
             """
             SELECT
                 a.id, a.doctor_id, a.patient_id, a.appointment_date, a.status, a.reason,
-                d.dept_code, d.is_available, d.name AS doctor_name,
+                d.role AS doctor_role, d.dept_code, d.is_available, d.name AS doctor_name,
                 p.age AS patient_age
             FROM appointments a
             INNER JOIN doctors d ON d.id = a.doctor_id
@@ -510,26 +662,44 @@ def checkin_appointment(appointment_id: int) -> QueueTokenOut:
                 f"{appt['doctor_name']} is currently unavailable for check-in."
             )
 
+        selected_doc = {
+            "id": appt["doctor_id"],
+            "name": appt["doctor_name"],
+            "role": appt.get("doctor_role", DoctorRole.OPHTHALMOLOGIST.value),
+            "dept_code": appt["dept_code"],
+            "is_available": appt["is_available"],
+        }
+        queue_stage, assigned_doc, target_doctor_id = _resolve_initial_stage(
+            cursor,
+            queue_date=today,
+            selected_doctor=selected_doc,
+            visit_type=VisitType.APPOINTMENT,
+            skip_optometry=skip_optometry,
+        )
+
         priority, is_senior = compute_priority(VisitType.APPOINTMENT, int(appt["patient_age"]))
         token_number, token_code = _next_department_token_number(
-            cursor, today, appt["dept_code"]
+            cursor, today, assigned_doc["dept_code"]
         )
 
         cursor.execute(
             """
             INSERT INTO queue_tokens (
                 queue_date, dept_code, token_number, token_code,
-                doctor_id, patient_id, appointment_id,
+                queue_stage, doctor_id, target_doctor_id, parent_token_id,
+                patient_id, appointment_id,
                 visit_type, priority, is_senior, status, notes
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'WAITING', %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, %s, %s, %s, %s, %s, 'WAITING', %s)
             """,
             (
                 today,
-                appt["dept_code"],
+                assigned_doc["dept_code"],
                 token_number,
                 token_code,
-                appt["doctor_id"],
+                queue_stage.value,
+                assigned_doc["id"],
+                target_doctor_id,
                 appt["patient_id"],
                 appointment_id,
                 VisitType.APPOINTMENT.value,
@@ -550,12 +720,12 @@ def checkin_appointment(appointment_id: int) -> QueueTokenOut:
 
 
 def create_queue_token(payload: QueueTokenCreate) -> QueueTokenOut:
-    """Register a walk-in or emergency patient directly into today's OPD queue."""
+    """Register a walk-in or emergency patient into Stage 1 Optometry (or direct Stage 2 for emergencies)."""
     today = date.today()
     with db_cursor(dictionary=True, transactional=True) as cursor:
         cursor.execute(
             """
-            SELECT id, name, dept_code, daily_capacity, is_available
+            SELECT id, name, role, dept_code, daily_capacity, is_available
             FROM doctors
             WHERE id = %s
             FOR UPDATE
@@ -571,17 +741,17 @@ def create_queue_token(payload: QueueTokenCreate) -> QueueTokenOut:
                 f"{doctor['name']} is currently unavailable for OPD consultations."
             )
 
-        # Enforce daily capacity for regular walk-ins/appointments; emergency overrides capacity
+        # Enforce daily capacity for regular walk-ins against the selected doctor/clinic
         if payload.visit_type != VisitType.EMERGENCY:
             cursor.execute(
                 """
                 SELECT COUNT(*) AS issued_today
                 FROM queue_tokens
-                WHERE doctor_id = %s
+                WHERE (doctor_id = %s OR target_doctor_id = %s)
                   AND queue_date = %s
                   AND status != 'SKIPPED'
                 """,
-                (payload.doctor_id, today),
+                (payload.doctor_id, payload.doctor_id, today),
             )
             issued_today = int(cursor.fetchone()["issued_today"])
             if issued_today >= int(doctor["daily_capacity"]):
@@ -597,45 +767,57 @@ def create_queue_token(payload: QueueTokenCreate) -> QueueTokenOut:
             gender=payload.gender,
         )
 
-        # Prevent issuing duplicate active WAITING/CALLING token for same patient & doctor today
+        # Prevent duplicate active WAITING/CALLING token for the same target clinic/doctor today
         cursor.execute(
             """
             SELECT token_code
             FROM queue_tokens
             WHERE patient_id = %s
-              AND doctor_id = %s
+              AND (doctor_id = %s OR target_doctor_id = %s)
               AND queue_date = %s
               AND status IN ('WAITING', 'CALLING')
             LIMIT 1
             """,
-            (patient_id, payload.doctor_id, today),
+            (patient_id, payload.doctor_id, payload.doctor_id, today),
         )
         active_token = cursor.fetchone()
         if active_token:
             raise DuplicateConflictError(
-                f"Patient already has active token {active_token['token_code']} in this doctor's queue today."
+                f"Patient already has active token {active_token['token_code']} in this clinic's queue today."
             )
+
+        queue_stage, assigned_doc, target_doctor_id = _resolve_initial_stage(
+            cursor,
+            queue_date=today,
+            selected_doctor=doctor,
+            visit_type=payload.visit_type,
+            skip_optometry=payload.skip_optometry,
+            optometrist_id=payload.optometrist_id,
+        )
 
         priority, is_senior = compute_priority(payload.visit_type, payload.age)
         token_number, token_code = _next_department_token_number(
-            cursor, today, doctor["dept_code"]
+            cursor, today, assigned_doc["dept_code"]
         )
 
         cursor.execute(
             """
             INSERT INTO queue_tokens (
                 queue_date, dept_code, token_number, token_code,
-                doctor_id, patient_id, appointment_id,
+                queue_stage, doctor_id, target_doctor_id, parent_token_id,
+                patient_id, appointment_id,
                 visit_type, priority, is_senior, status, notes
             )
-            VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, %s, %s, 'WAITING', %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, %s, NULL, %s, %s, %s, 'WAITING', %s)
             """,
             (
                 today,
-                doctor["dept_code"],
+                assigned_doc["dept_code"],
                 token_number,
                 token_code,
-                payload.doctor_id,
+                queue_stage.value,
+                assigned_doc["id"],
+                target_doctor_id,
                 patient_id,
                 payload.visit_type.value,
                 priority,
@@ -649,18 +831,18 @@ def create_queue_token(payload: QueueTokenCreate) -> QueueTokenOut:
 
 
 def call_next_token(doctor_id: int) -> CallNextResponse:
-    """Atomically complete current CALLING token and call the next highest-priority WAITING token."""
+    """Atomically complete current CALLING token (auto-forwarding Optometry -> Doctor) and call next."""
     today = date.today()
     with db_cursor(dictionary=True, transactional=True) as cursor:
         cursor.execute(
-            "SELECT id, name, room_number FROM doctors WHERE id = %s FOR UPDATE",
+            "SELECT id, name, role, room_number FROM doctors WHERE id = %s FOR UPDATE",
             (doctor_id,),
         )
         doctor = cursor.fetchone()
         if not doctor:
             raise ResourceNotFoundError(f"Doctor with id={doctor_id} not found")
 
-        # 1. Transition any currently CALLING token for this doctor today -> COMPLETED
+        # 1. Transition any currently CALLING token for this provider today -> COMPLETED
         cursor.execute(
             """
             SELECT id
@@ -672,6 +854,7 @@ def call_next_token(doctor_id: int) -> CallNextResponse:
         )
         current_calling = cursor.fetchone()
         completed_out: Optional[QueueTokenOut] = None
+        forwarded_out: Optional[QueueTokenOut] = None
 
         if current_calling:
             cursor.execute(
@@ -682,7 +865,9 @@ def call_next_token(doctor_id: int) -> CallNextResponse:
                 """,
                 (current_calling["id"],),
             )
-            completed_out = _row_to_token_out(_fetch_token_by_id(cursor, current_calling["id"]))
+            completed_row = _fetch_token_by_id(cursor, current_calling["id"])
+            forwarded_out = _forward_optometry_to_doctor(cursor, completed_row)
+            completed_out = _row_to_token_out(completed_row, forwarded_token=forwarded_out)
 
         # 2. Select and lock the next highest-priority WAITING token
         cursor.execute(
@@ -722,23 +907,30 @@ def call_next_token(doctor_id: int) -> CallNextResponse:
         )
         remaining_waiting = int(cursor.fetchone()["remaining"])
 
+        forward_note = (
+            f" Forwarded to {forwarded_out.doctor_name} as {forwarded_out.token_code}."
+            if forwarded_out
+            else ""
+        )
         if called_out and completed_out:
-            message = f"Completed {completed_out.token_code}; now calling {called_out.token_code}."
+            message = f"Completed {completed_out.token_code}.{forward_note} Now calling {called_out.token_code}."
         elif called_out:
             message = f"Now calling {called_out.token_code} to {doctor['room_number']}."
         elif completed_out:
-            message = f"Completed {completed_out.token_code}. No more patients waiting."
+            message = f"Completed {completed_out.token_code}.{forward_note} No more patients waiting."
         else:
             message = "No patients currently calling or waiting."
 
         return CallNextResponse(
             doctor_id=doctor["id"],
             doctor_name=doctor["name"],
+            doctor_role=DoctorRole(doctor.get("role", DoctorRole.OPHTHALMOLOGIST.value)),
             room_number=doctor["room_number"],
             completed_token=completed_out,
+            forwarded_token=forwarded_out,
             called_token=called_out,
             remaining_waiting=remaining_waiting,
-            message=message,
+            message=message.strip(),
         )
 
 
@@ -747,11 +939,11 @@ def update_token_status(
     new_status: TokenStatus,
     notes: Optional[str] = None,
 ) -> QueueTokenOut:
-    """Transition a queue token's status with strict finite-state validation."""
+    """Transition a queue token's status with strict validation and Optometry -> Doctor auto-forwarding."""
     with db_cursor(dictionary=True, transactional=True) as cursor:
         cursor.execute(
             """
-            SELECT id, doctor_id, queue_date, status, notes
+            SELECT id, doctor_id, queue_date, queue_stage, target_doctor_id, status, notes
             FROM queue_tokens
             WHERE id = %s
             FOR UPDATE
@@ -774,7 +966,6 @@ def update_token_status(
                 f"Invalid status transition from '{current_status.value}' to '{new_status.value}'."
             )
 
-        # Ensure at most one CALLING token exists per doctor per day
         if new_status == TokenStatus.CALLING:
             cursor.execute(
                 """
@@ -834,15 +1025,20 @@ def update_token_status(
             )
 
         updated_row = _fetch_token_by_id(cursor, token_id)
-        return _row_to_token_out(updated_row)
+        forwarded_out: Optional[QueueTokenOut] = None
+        if new_status == TokenStatus.COMPLETED:
+            forwarded_out = _forward_optometry_to_doctor(cursor, updated_row)
+
+        return _row_to_token_out(updated_row, forwarded_token=forwarded_out)
 
 
 def get_live_queue_board(
     *,
     doctor_id: Optional[int] = None,
     department: Optional[str] = None,
+    queue_stage: Optional[QueueStage] = None,
 ) -> QueueBoardResponse:
-    """Fetch today's live OPD queue board with per-patient estimated wait time."""
+    """Fetch today's live two-stage Eye OPD queue board with per-patient estimated wait time."""
     today = date.today()
     conditions = ["t.queue_date = %s"]
     params: list[Any] = [today]
@@ -853,17 +1049,25 @@ def get_live_queue_board(
     if department:
         conditions.append("LOWER(d.department) = LOWER(%s)")
         params.append(department.strip())
+    if queue_stage is not None:
+        conditions.append("t.queue_stage = %s")
+        params.append(queue_stage.value)
 
     where_sql = " AND ".join(conditions)
     sql = f"""
         SELECT
             t.id, t.queue_date, t.dept_code, t.token_number, t.token_code,
-            t.doctor_id, d.name AS doctor_name, d.department, d.room_number, d.avg_consult_mins,
+            t.queue_stage, t.doctor_id, d.name AS doctor_name, d.role AS doctor_role,
+            d.department, d.room_number, d.avg_consult_mins,
+            t.target_doctor_id, td.name AS target_doctor_name,
+            td.department AS target_department, td.room_number AS target_room_number,
+            t.parent_token_id,
             t.patient_id, p.full_name AS patient_name, p.phone AS patient_phone, p.age AS patient_age,
             t.appointment_id, t.visit_type, t.priority, t.is_senior, t.status, t.notes,
             t.called_at, t.completed_at, t.created_at
         FROM queue_tokens t
         INNER JOIN doctors d ON d.id = t.doctor_id
+        LEFT JOIN doctors td ON td.id = t.target_doctor_id
         INNER JOIN patients p ON p.id = t.patient_id
         WHERE {where_sql}
         ORDER BY t.priority ASC, t.created_at ASC, t.id ASC
@@ -878,11 +1082,8 @@ def get_live_queue_board(
     skipped: list[QueueTokenOut] = []
     completed_count = 0
 
-    # Track how many WAITING patients are ahead per doctor (plus whether doctor is actively CALLING)
-    calling_doctors: set[int] = set()
     for row in rows:
         if row["status"] == TokenStatus.CALLING.value:
-            calling_doctors.add(row["doctor_id"])
             calling.append(_row_to_token_out(row, patients_ahead=0, estimated_wait_mins=0))
 
     doctor_waiting_pos: dict[int, int] = {}
@@ -892,7 +1093,6 @@ def get_live_queue_board(
             doc_id = row["doctor_id"]
             idx = doctor_waiting_pos.get(doc_id, 0)
             doctor_waiting_pos[doc_id] = idx + 1
-            # Patients ahead in queue (waiting before this patient; +0 if first waiting, or index in waiting list)
             patients_ahead = idx
             est_wait = patients_ahead * int(row["avg_consult_mins"])
             waiting.append(
@@ -927,20 +1127,49 @@ def lookup_patient_queue_tokens(
     token_code: Optional[str] = None,
     phone: Optional[str] = None,
 ) -> list[QueueTokenOut]:
-    """Look up today's queue tokens by token_code or patient phone with live ETA."""
+    """Look up today's queue tokens (including completed Stage 1 Optometry & active Stage 2 Doctor)."""
     if not token_code and not phone:
         raise BusinessRuleViolationError("Provide either token_code or phone to look up queue status.")
 
+    today = date.today()
     board = get_live_queue_board()
-    all_active = board.calling + board.waiting + board.skipped
-    matches: list[QueueTokenOut] = []
+    active_by_id = {tok.id: tok for tok in (board.calling + board.waiting + board.skipped)}
 
-    target_code = token_code.strip().upper() if token_code else None
-    target_phone = phone.strip() if phone else None
+    conditions = ["t.queue_date = %s"]
+    params: list[Any] = [today]
+    if token_code:
+        conditions.append("UPPER(t.token_code) = UPPER(%s)")
+        params.append(token_code.strip())
+    elif phone:
+        conditions.append("p.phone LIKE %s")
+        params.append(f"%{phone.strip()}")
 
-    for item in all_active:
-        if target_code and item.token_code.upper() == target_code:
-            matches.append(item)
-        elif target_phone and item.patient_phone.endswith(target_phone):
-            matches.append(item)
-    return matches
+    sql = f"""
+        SELECT
+            t.id, t.queue_date, t.dept_code, t.token_number, t.token_code,
+            t.queue_stage, t.doctor_id, d.name AS doctor_name, d.role AS doctor_role,
+            d.department, d.room_number, d.avg_consult_mins,
+            t.target_doctor_id, td.name AS target_doctor_name,
+            td.department AS target_department, td.room_number AS target_room_number,
+            t.parent_token_id,
+            t.patient_id, p.full_name AS patient_name, p.phone AS patient_phone, p.age AS patient_age,
+            t.appointment_id, t.visit_type, t.priority, t.is_senior, t.status, t.notes,
+            t.called_at, t.completed_at, t.created_at
+        FROM queue_tokens t
+        INNER JOIN doctors d ON d.id = t.doctor_id
+        LEFT JOIN doctors td ON td.id = t.target_doctor_id
+        INNER JOIN patients p ON p.id = t.patient_id
+        WHERE {' AND '.join(conditions)}
+        ORDER BY t.created_at ASC, t.id ASC
+    """
+    with db_cursor(dictionary=True, transactional=False) as cursor:
+        cursor.execute(sql, tuple(params))
+        rows = cursor.fetchall()
+
+    results: list[QueueTokenOut] = []
+    for row in rows:
+        if row["id"] in active_by_id:
+            results.append(active_by_id[row["id"]])
+        else:
+            results.append(_row_to_token_out(row))
+    return results

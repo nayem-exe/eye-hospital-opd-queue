@@ -7,6 +7,7 @@ from fastapi import APIRouter, Query, status
 from app.schemas import (
     CallNextResponse,
     QueueBoardResponse,
+    QueueStage,
     QueueTokenCreate,
     QueueTokenOut,
     TokenStatusUpdate,
@@ -42,9 +43,14 @@ def update_token_status(token_id: int, payload: TokenStatusUpdate) -> QueueToken
 def get_queue_board(
     doctor_id: Optional[int] = Query(default=None, gt=0),
     department: Optional[str] = Query(default=None),
+    queue_stage: Optional[QueueStage] = Query(default=None),
 ) -> QueueBoardResponse:
     """Return currently calling tokens, priority-ordered waiting queue, and wait-time estimates."""
-    return queue_service.get_live_queue_board(doctor_id=doctor_id, department=department)
+    return queue_service.get_live_queue_board(
+        doctor_id=doctor_id,
+        department=department,
+        queue_stage=queue_stage,
+    )
 
 
 @router.get("/lookup", response_model=list[QueueTokenOut])

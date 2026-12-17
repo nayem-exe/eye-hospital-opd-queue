@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { UserPlus, CheckCircle2, AlertCircle, RotateCcw, XCircle } from "lucide-react";
 import { api } from "../api";
-import { PriorityBadges, StatusBadge } from "./PriorityBadge";
+import { PriorityBadges, StageBadge, StatusBadge } from "./PriorityBadge";
 
 const TRIAGE_PRESETS = [
   "Sudden vision loss / retinal flashes",
@@ -55,9 +55,13 @@ export default function ReceptionDeskTab({ doctors, appointments, board, onDataC
         visit_type: walkIn.visit_type,
         notes: formattedNotes,
       });
+      const nextMsg =
+        token.queue_stage === "OPTOMETRY" && token.target_doctor_name
+          ? ` (Stage 1 Optometry: ${token.doctor_name} → Next: ${token.target_doctor_name})`
+          : ` (${token.doctor_name} · ${token.room_number})`;
       setFeedback({
         type: "success",
-        message: `Issued Token ${token.token_code} (${token.visit_type}, Priority P${token.priority}) for ${token.patient_name}.`,
+        message: `Issued Token ${token.token_code} (${token.visit_type}, P${token.priority}) for ${token.patient_name}${nextMsg}.`,
       });
       setWalkIn((prev) => ({ ...prev, full_name: "", phone: "", age: "", notes: "" }));
       onDataChanged?.();
@@ -72,9 +76,13 @@ export default function ReceptionDeskTab({ doctors, appointments, board, onDataC
     setFeedback({ type: "", message: "" });
     try {
       const token = await api.checkinAppointment(apptId);
+      const nextMsg =
+        token.queue_stage === "OPTOMETRY" && token.target_doctor_name
+          ? ` → Stage 1 Optometry (${token.room_number}), then ${token.target_doctor_name}`
+          : "";
       setFeedback({
         type: "success",
-        message: `Checked in! Issued token ${token.token_code} for ${token.patient_name}.`,
+        message: `Checked in! Issued token ${token.token_code} for ${token.patient_name}${nextMsg}.`,
       });
       onDataChanged?.();
     } catch (err) {
@@ -393,6 +401,7 @@ export default function ReceptionDeskTab({ doctors, appointments, board, onDataC
                       <div className="flex items-center gap-2">
                         <span className="font-bold text-slate-900">{tok.token_code}</span>
                         <span className="text-sm font-medium text-slate-700">{tok.patient_name}</span>
+                        <StageBadge stage={tok.queue_stage} />
                         <PriorityBadges visitType={tok.visit_type} isSenior={tok.is_senior} />
                       </div>
                       <p className="text-xs text-slate-500">

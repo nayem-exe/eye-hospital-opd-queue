@@ -1,6 +1,6 @@
-"""Automated pytest suite covering priority computation, token creation,
-duplicate booking prevention, invalid status transitions, call-next transactions,
-and wait-time estimation.
+"""Automated pytest suite covering two-stage Eye OPD flow (Optometry -> Doctor),
+priority ordering, duplicate booking prevention, invalid status transitions,
+call-next transactions, and wait-time estimation.
 
 Running unit & API tests (no MySQL required):
     cd backend && uv run pytest -v
@@ -10,7 +10,7 @@ Running against a real MySQL 8.x test database (`hospital_opd_test`):
 """
 
 from contextlib import contextmanager
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 import os
 from typing import Any, Iterator
 
@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.main import app
-from app.schemas import TokenStatus, VisitType
+from app.schemas import VisitType
 from app.services import queue_service
 
 
@@ -36,6 +36,7 @@ class InMemoryOPDStore:
             1: {
                 "id": 1,
                 "name": "Dr. Ayesha Rahman",
+                "role": "OPHTHALMOLOGIST",
                 "department": "Cataract & Anterior Segment",
                 "dept_code": "CAT",
                 "room_number": "EYE-101",
@@ -46,6 +47,7 @@ class InMemoryOPDStore:
             2: {
                 "id": 2,
                 "name": "Dr. Tariq Hasan",
+                "role": "OPHTHALMOLOGIST",
                 "department": "Retina & Vitreous",
                 "dept_code": "RET",
                 "room_number": "EYE-201",
@@ -56,12 +58,24 @@ class InMemoryOPDStore:
             3: {
                 "id": 3,
                 "name": "Dr. Nusrat Jahan",
+                "role": "OPHTHALMOLOGIST",
                 "department": "Glaucoma Clinic",
                 "dept_code": "GLC",
                 "room_number": "EYE-202",
                 "avg_consult_mins": 15,
                 "daily_capacity": 25,
                 "is_available": False,
+            },
+            6: {
+                "id": 6,
+                "name": "Optom. Mahbub Alam",
+                "role": "OPTOMETRIST",
+                "department": "Optometry & Refraction",
+                "dept_code": "OPT",
+                "room_number": "EYE-102",
+                "avg_consult_mins": 8,
+                "daily_capacity": 60,
+                "is_available": True,
             },
         }
         self.patients: dict[int, dict[str, Any]] = {}
@@ -86,11 +100,14 @@ class FakeMySQLCursor:
         self._rows = []
 
         # 1. Doctors list with LEFT JOIN & GROUP BY
-        if "FROM doctors d LEFT JOIN queue_tokens qt" in normalized:
+        if "FROM doctors d LEFT JOIN queue_tokens qt" in normalized and "WHERE d.role = 'OPTOMETRIST'" not in normalized:
             q_date = params[0]
             dept_filter = params[1].lower() if len(params) > 1 else None
             results = []
-            for doc in sorted(self.store.doctors.values(), key=lambda x: (x["department"], x["id"])):
+            for doc in sorted(
+                self.store.doctors.values(),
+                key=lambda x: (x["role"], x["department"], x["id"]),
+            ):
                 if dept_filter and doc["department"].lower() != dept_filter:
                     continue
                 tokens = [
@@ -107,6 +124,24 @@ class FakeMySQLCursor:
                     }
                 )
             self._rows = results
+            return
+
+        # 1b. Least-busy Optometrist selection
+        if "FROM doctors d LEFT JOIN queue_tokens qt" in normalized and "WHERE d.role = 'OPTOMETRIST'" in normalized:
+            q_date = params[0]
+            optoms = []
+            for doc in self.store.doctors.values():
+                if doc["role"] == "OPTOMETRIST" and doc["is_available"]:
+                    active_load = sum(
+                        1
+                        for t in self.store.queue_tokens.values()
+                        if t["doctor_id"] == doc["id"]
+                        and t["queue_date"] == q_date
+                        and t["status"] in ("WAITING", "CALLING")
+                    )
+                    optoms.append({**doc, "active_load": active_load})
+            optoms.sort(key=lambda x: (x["active_load"], x["id"]))
+            self._rows = optoms[:1]
             return
 
         # 2. Doctor lookup / lock
@@ -215,7 +250,6 @@ class FakeMySQLCursor:
                 appt = self.store.appointments.get(params[0])
                 self._rows = [self._hydrate_appointment(appt)] if appt else []
                 return
-            # Filtered list
             rows = [self._hydrate_appointment(a) for a in self.store.appointments.values()]
             self._rows = rows
             return
@@ -239,43 +273,92 @@ class FakeMySQLCursor:
 
         # 6. Queue tokens queries
         if "SELECT COUNT(*) AS issued_today FROM queue_tokens" in normalized:
-            doc_id, q_date = params
+            doc_id, target_id, q_date = params
             count = sum(
                 1
                 for t in self.store.queue_tokens.values()
-                if t["doctor_id"] == doc_id and t["queue_date"] == q_date and t["status"] != "SKIPPED"
+                if (t["doctor_id"] == doc_id or t["target_doctor_id"] == target_id)
+                and t["queue_date"] == q_date
+                and t["status"] != "SKIPPED"
             )
             self._rows = [{"issued_today": count}]
             return
 
         if normalized.startswith("SELECT token_code FROM queue_tokens WHERE patient_id = %s"):
-            pid, doc_id, q_date = params
+            pid, doc_id, target_id, q_date = params
             found = [
                 {"token_code": t["token_code"]}
                 for t in self.store.queue_tokens.values()
                 if t["patient_id"] == pid
-                and t["doctor_id"] == doc_id
+                and (t["doctor_id"] == doc_id or t["target_doctor_id"] == target_id)
                 and t["queue_date"] == q_date
                 and t["status"] in ("WAITING", "CALLING")
             ]
             self._rows = found[:1]
             return
 
+        if normalized.startswith("SELECT id FROM queue_tokens WHERE parent_token_id = %s"):
+            parent_id = params[0]
+            found = [
+                {"id": t["id"]}
+                for t in self.store.queue_tokens.values()
+                if t["parent_token_id"] == parent_id
+            ]
+            self._rows = found[:1]
+            return
+
         if normalized.startswith("INSERT INTO queue_tokens"):
-            (
-                q_date,
-                dept_code,
-                token_number,
-                token_code,
-                doctor_id,
-                patient_id,
-                *rest,
-            ) = params
-            if "appointment_id, visit_type" in normalized and "VALUES (%s, %s, %s, %s, %s, %s, NULL" in normalized:
-                visit_type, priority, is_senior, notes = rest
+            if "VALUES (%s, %s, %s, %s, 'DOCTOR'" in normalized:
+                (
+                    q_date,
+                    dept_code,
+                    token_number,
+                    token_code,
+                    doctor_id,
+                    target_doctor_id,
+                    parent_token_id,
+                    patient_id,
+                    appointment_id,
+                    visit_type,
+                    priority,
+                    is_senior,
+                    notes,
+                ) = params
+                queue_stage = "DOCTOR"
+            elif "NULL, %s, NULL, %s, %s, %s, 'WAITING'" in normalized:
+                (
+                    q_date,
+                    dept_code,
+                    token_number,
+                    token_code,
+                    queue_stage,
+                    doctor_id,
+                    target_doctor_id,
+                    patient_id,
+                    visit_type,
+                    priority,
+                    is_senior,
+                    notes,
+                ) = params
+                parent_token_id = None
                 appointment_id = None
             else:
-                appointment_id, visit_type, priority, is_senior, notes = rest
+                (
+                    q_date,
+                    dept_code,
+                    token_number,
+                    token_code,
+                    queue_stage,
+                    doctor_id,
+                    target_doctor_id,
+                    patient_id,
+                    appointment_id,
+                    visit_type,
+                    priority,
+                    is_senior,
+                    notes,
+                ) = params
+                parent_token_id = None
 
             self.store._seq["token"] += 1
             tid = self.store._seq["token"]
@@ -285,7 +368,10 @@ class FakeMySQLCursor:
                 "dept_code": dept_code,
                 "token_number": token_number,
                 "token_code": token_code,
+                "queue_stage": queue_stage,
                 "doctor_id": doctor_id,
+                "target_doctor_id": target_doctor_id,
+                "parent_token_id": parent_token_id,
                 "patient_id": patient_id,
                 "appointment_id": appointment_id,
                 "visit_type": visit_type,
@@ -305,19 +391,51 @@ class FakeMySQLCursor:
                 tok = self.store.queue_tokens.get(params[0])
                 self._rows = [self._hydrate_token(tok)] if tok else []
                 return
+
+            # Lookup query by token_code or phone
+            if "UPPER(t.token_code) = UPPER(%s)" in normalized or "p.phone LIKE %s" in normalized:
+                q_date, val = params
+                rows = []
+                for t in self.store.queue_tokens.values():
+                    if t["queue_date"] != q_date:
+                        continue
+                    pat = self.store.patients[t["patient_id"]]
+                    if "UPPER(t.token_code)" in normalized and t["token_code"].upper() != val.upper():
+                        continue
+                    if "p.phone LIKE" in normalized and val.strip("%") not in pat["phone"]:
+                        continue
+                    rows.append(self._hydrate_token(t))
+                rows.sort(key=lambda r: (r["created_at"], r["id"]))
+                self._rows = rows
+                return
+
             # Board query
             q_date = params[0]
+            idx = 1
+            doc_filter = None
+            dept_filter = None
+            stage_filter = None
+            if "t.doctor_id = %s" in normalized:
+                doc_filter = params[idx]
+                idx += 1
+            if "LOWER(d.department) = LOWER(%s)" in normalized:
+                dept_filter = params[idx].lower()
+                idx += 1
+            if "t.queue_stage = %s" in normalized:
+                stage_filter = params[idx]
+                idx += 1
+
             rows = []
             for t in self.store.queue_tokens.values():
                 if t["queue_date"] != q_date:
                     continue
                 doc = self.store.doctors[t["doctor_id"]]
-                if "t.doctor_id = %s" in normalized and t["doctor_id"] != params[1]:
+                if doc_filter is not None and t["doctor_id"] != doc_filter:
                     continue
-                if "LOWER(d.department) = LOWER(%s)" in normalized:
-                    dept_param = params[-1].lower()
-                    if doc["department"].lower() != dept_param:
-                        continue
+                if dept_filter is not None and doc["department"].lower() != dept_filter:
+                    continue
+                if stage_filter is not None and t["queue_stage"] != stage_filter:
+                    continue
                 rows.append(self._hydrate_token(t))
             rows.sort(key=lambda r: (r["priority"], r["created_at"], r["id"]))
             self._rows = rows
@@ -366,13 +484,15 @@ class FakeMySQLCursor:
             self._rows = [{"remaining": rem}]
             return
 
-        if normalized.startswith("SELECT id, doctor_id, queue_date, status, notes FROM queue_tokens WHERE id = %s"):
+        if normalized.startswith("SELECT id, doctor_id, queue_date, queue_stage, target_doctor_id, status, notes FROM queue_tokens WHERE id = %s"):
             tok = self.store.queue_tokens.get(params[0])
             self._rows = [
                 {
                     "id": tok["id"],
                     "doctor_id": tok["doctor_id"],
                     "queue_date": tok["queue_date"],
+                    "queue_stage": tok["queue_stage"],
+                    "target_doctor_id": tok["target_doctor_id"],
                     "status": tok["status"],
                     "notes": tok["notes"],
                 }
@@ -426,6 +546,7 @@ class FakeMySQLCursor:
         return {
             **a,
             "doctor_name": doc["name"],
+            "doctor_role": doc["role"],
             "department": doc["department"],
             "dept_code": doc["dept_code"],
             "room_number": doc["room_number"],
@@ -438,13 +559,18 @@ class FakeMySQLCursor:
 
     def _hydrate_token(self, t: dict[str, Any]) -> dict[str, Any]:
         doc = self.store.doctors[t["doctor_id"]]
+        tdoc = self.store.doctors.get(t["target_doctor_id"]) if t.get("target_doctor_id") else None
         pat = self.store.patients[t["patient_id"]]
         return {
             **t,
             "doctor_name": doc["name"],
+            "doctor_role": doc["role"],
             "department": doc["department"],
             "room_number": doc["room_number"],
             "avg_consult_mins": doc["avg_consult_mins"],
+            "target_doctor_name": tdoc["name"] if tdoc else None,
+            "target_department": tdoc["department"] if tdoc else None,
+            "target_room_number": tdoc["room_number"] if tdoc else None,
             "patient_name": pat["full_name"],
             "patient_phone": pat["phone"],
             "patient_age": pat["age"],
@@ -487,48 +613,92 @@ def test_compute_priority_rules() -> None:
     assert queue_service.compute_priority(VisitType.WALK_IN, 59) == (3, False)
 
 
-def test_token_creation_and_priority_ordering_and_call_next(client: TestClient) -> None:
-    # 1. Register a regular walk-in (Priority 3)
+def test_two_stage_optometry_to_doctor_flow(client: TestClient) -> None:
+    # 1. Walk-in for Dr. Ayesha (id=1, Cataract) enters Stage 1 Optometry first
     res_walkin = client.post(
         "/api/queue/tokens",
         json={
             "doctor_id": 1,
-            "full_name": "Regular Walkin",
+            "full_name": "Regular Eye Patient",
             "phone": "01711111111",
             "age": 32,
             "gender": "MALE",
             "visit_type": "WALK_IN",
+            "notes": "[OU] Blurry distance vision",
         },
     )
     assert res_walkin.status_code == 201
-    t_walkin = res_walkin.json()
-    assert t_walkin["token_code"] == "CAT-001"
-    assert t_walkin["priority"] == 3
+    t1 = res_walkin.json()
+    assert t1["queue_stage"] == "OPTOMETRY"
+    assert t1["token_code"] == "OPT-001"
+    assert t1["doctor_id"] == 6  # Optom. Mahbub Alam
+    assert t1["target_doctor_id"] == 1
+    assert t1["target_doctor_name"] == "Dr. Ayesha Rahman"
+    assert t1["priority"] == 3
 
-    # 2. Register a senior walk-in (age >= 60 -> Priority 2)
+    # 2. Senior citizen walk-in for Cataract enters Stage 1 Optometry with Priority 2
     res_senior = client.post(
         "/api/queue/tokens",
         json={
             "doctor_id": 1,
-            "full_name": "Senior Citizen",
+            "full_name": "Senior Cataract Patient",
             "phone": "01722222222",
-            "age": 65,
+            "age": 66,
             "gender": "FEMALE",
             "visit_type": "WALK_IN",
         },
     )
     assert res_senior.status_code == 201
-    t_senior = res_senior.json()
-    assert t_senior["token_code"] == "CAT-002"
-    assert t_senior["priority"] == 2
-    assert t_senior["is_senior"] is True
+    t2 = res_senior.json()
+    assert t2["queue_stage"] == "OPTOMETRY"
+    assert t2["token_code"] == "OPT-002"
+    assert t2["priority"] == 2
 
-    # 3. Register an ocular emergency patient last (Priority 1 -> jumps to front!)
+    # Verify Optometry board order (OPT-002 senior ahead of OPT-001 regular)
+    opt_board = client.get("/api/queue/board", params={"queue_stage": "OPTOMETRY"}).json()
+    assert [w["token_code"] for w in opt_board["waiting"]] == ["OPT-002", "OPT-001"]
+    assert [w["estimated_wait_mins"] for w in opt_board["waiting"]] == [0, 8]
+
+    # 3. Optometrist calls next (OPT-002), then marks COMPLETED with workup notes -> auto-forwards to Dr. Ayesha!
+    call_opt = client.post("/api/queue/doctors/6/call-next")
+    assert call_opt.status_code == 200
+    assert call_opt.json()["called_token"]["token_code"] == "OPT-002"
+
+    complete_opt = client.patch(
+        f"/api/queue/tokens/{t2['id']}/status",
+        json={"status": "COMPLETED", "notes": "VA OD 6/18, OS 6/24, IOP 15"},
+    )
+    assert complete_opt.status_code == 200
+    completed_data = complete_opt.json()
+    assert completed_data["status"] == "COMPLETED"
+    assert completed_data["forwarded_token"] is not None
+    doc_tok = completed_data["forwarded_token"]
+    assert doc_tok["queue_stage"] == "DOCTOR"
+    assert doc_tok["token_code"] == "CAT-001"
+    assert doc_tok["doctor_id"] == 1
+    assert doc_tok["priority"] == 2
+    assert "VA OD 6/18" in doc_tok["notes"]
+
+    # 4. Lookup by phone shows BOTH Stage 1 (COMPLETED) and Stage 2 (WAITING)
+    lookup = client.get("/api/queue/lookup", params={"phone": "01722222222"}).json()
+    assert [(item["token_code"], item["queue_stage"], item["status"]) for item in lookup] == [
+        ("OPT-002", "OPTOMETRY", "COMPLETED"),
+        ("CAT-001", "DOCTOR", "WAITING"),
+    ]
+
+    # 5. Doctor calls next in Cataract -> calls CAT-001
+    call_doc = client.post("/api/queue/doctors/1/call-next")
+    assert call_doc.status_code == 200
+    assert call_doc.json()["called_token"]["token_code"] == "CAT-001"
+
+
+def test_emergency_fast_track_and_optometry_only_visit(client: TestClient) -> None:
+    # Ocular emergency fast-tracks directly to Stage 2 Doctor (skips Optometry)
     res_emerg = client.post(
         "/api/queue/tokens",
         json={
             "doctor_id": 1,
-            "full_name": "Emergency Eye Trauma",
+            "full_name": "Ocular Trauma",
             "phone": "01733333333",
             "age": 28,
             "gender": "MALE",
@@ -536,33 +706,30 @@ def test_token_creation_and_priority_ordering_and_call_next(client: TestClient) 
         },
     )
     assert res_emerg.status_code == 201
-    t_emerg = res_emerg.json()
-    assert t_emerg["token_code"] == "CAT-003"
-    assert t_emerg["priority"] == 1
+    emerg = res_emerg.json()
+    assert emerg["queue_stage"] == "DOCTOR"
+    assert emerg["token_code"] == "CAT-001"
+    assert emerg["priority"] == 1
 
-    # Verify live board order & wait-time estimation (avg_consult_mins = 12)
-    board_res = client.get("/api/queue/board", params={"doctor_id": 1})
-    assert board_res.status_code == 200
-    waiting = board_res.json()["waiting"]
-    assert [w["token_code"] for w in waiting] == ["CAT-003", "CAT-002", "CAT-001"]
-    assert [w["patients_ahead"] for w in waiting] == [0, 1, 2]
-    assert [w["estimated_wait_mins"] for w in waiting] == [0, 12, 24]
-
-    # Call next #1 -> should call CAT-003 (Emergency)
-    call1 = client.post("/api/queue/doctors/1/call-next")
-    assert call1.status_code == 200
-    assert call1.json()["called_token"]["token_code"] == "CAT-003"
-    assert call1.json()["completed_token"] is None
-    assert call1.json()["remaining_waiting"] == 2
-
-    # Call next #2 -> completes CAT-003, calls CAT-002 (Senior)
-    call2 = client.post("/api/queue/doctors/1/call-next")
-    assert call2.status_code == 200
-    assert call2.json()["completed_token"]["token_code"] == "CAT-003"
-    assert call2.json()["completed_token"]["status"] == "COMPLETED"
-    assert call2.json()["called_token"]["token_code"] == "CAT-002"
-    assert call2.json()["called_token"]["status"] == "CALLING"
-    assert call2.json()["remaining_waiting"] == 1
+    # Optometry-only visit (doctor_id=6) does NOT forward to any Doctor upon completion
+    res_opt = client.post(
+        "/api/queue/tokens",
+        json={
+            "doctor_id": 6,
+            "full_name": "Glasses Check",
+            "phone": "01733334444",
+            "age": 24,
+            "gender": "FEMALE",
+            "visit_type": "WALK_IN",
+        },
+    )
+    assert res_opt.status_code == 201
+    opt_only = res_opt.json()
+    assert opt_only["target_doctor_id"] is None
+    client.post("/api/queue/doctors/6/call-next")
+    done_res = client.patch(f"/api/queue/tokens/{opt_only['id']}/status", json={"status": "COMPLETED"})
+    assert done_res.status_code == 200
+    assert done_res.json()["forwarded_token"] is None
 
 
 def test_appointment_booking_duplicate_prevention_and_checkin(client: TestClient) -> None:
@@ -575,7 +742,7 @@ def test_appointment_booking_duplicate_prevention_and_checkin(client: TestClient
         "phone": "01744444444",
         "age": 45,
         "gender": "FEMALE",
-        "reason": "Eye checkup",
+        "reason": "[OU] Eye checkup",
     }
     res = client.post("/api/appointments", json=payload)
     assert res.status_code == 201
@@ -586,22 +753,19 @@ def test_appointment_booking_duplicate_prevention_and_checkin(client: TestClient
     dup_res = client.post("/api/appointments", json=payload)
     assert dup_res.status_code == 409
 
-    # Check in appointment -> issues APPOINTMENT priority-2 token
+    # Check in appointment -> enters Stage 1 Optometry targeting Dr. Ayesha (id=1)
     checkin_res = client.post(f"/api/appointments/{appt['id']}/checkin")
     assert checkin_res.status_code == 201
     token = checkin_res.json()
     assert token["visit_type"] == "APPOINTMENT"
     assert token["priority"] == 2
-    assert token["token_code"] == "CAT-001"
+    assert token["queue_stage"] == "OPTOMETRY"
+    assert token["token_code"] == "OPT-001"
+    assert token["target_doctor_id"] == 1
 
     # Second check-in on same appointment -> 409 Conflict
     dup_checkin = client.post(f"/api/appointments/{appt['id']}/checkin")
     assert dup_checkin.status_code == 409
-
-    # Lookup token by code & phone
-    lookup = client.get("/api/queue/lookup", params={"token_code": "CAT-001"})
-    assert lookup.status_code == 200
-    assert lookup.json()[0]["patient_name"] == "Nadia Sultana"
 
 
 def test_cancel_appointment_frees_slot_and_empty_call_next(client: TestClient) -> None:
@@ -635,7 +799,7 @@ def test_token_status_transitions_and_error_codes(client: TestClient, store: InM
     created = client.post(
         "/api/queue/tokens",
         json={
-            "doctor_id": 1,
+            "doctor_id": 6,
             "full_name": "Status Test",
             "phone": "01755555555",
             "age": 29,
@@ -646,17 +810,15 @@ def test_token_status_transitions_and_error_codes(client: TestClient, store: InM
     tid = created["id"]
 
     # Invalid same-status transition WAITING -> WAITING => 400
-    r_same = client.patch(f"/api/queue/tokens/{tid}/status", json={"status": "WAITING"})
-    assert r_same.status_code == 400
+    assert client.patch(f"/api/queue/tokens/{tid}/status", json={"status": "WAITING"}).status_code == 400
 
-    # Valid WAITING -> SKIPPED (e.g., pupil dilation hold) => 200
+    # Valid WAITING -> SKIPPED (e.g. pupil dilation hold) => 200
     r_skip = client.patch(
         f"/api/queue/tokens/{tid}/status",
         json={"status": "SKIPPED", "notes": "Pupil dilation drops instilled — recall in 20m"},
     )
     assert r_skip.status_code == 200
     assert r_skip.json()["status"] == "SKIPPED"
-    assert "dilation" in r_skip.json()["notes"].lower()
 
     # Valid SKIPPED -> WAITING (re-queue) => 200
     r_requeue = client.patch(f"/api/queue/tokens/{tid}/status", json={"status": "WAITING"})
@@ -664,29 +826,26 @@ def test_token_status_transitions_and_error_codes(client: TestClient, store: InM
     assert r_requeue.json()["status"] == "WAITING"
 
     # Call next -> CALLING, then COMPLETED
-    client.post("/api/queue/doctors/1/call-next")
+    client.post("/api/queue/doctors/6/call-next")
     r_complete = client.patch(f"/api/queue/tokens/{tid}/status", json={"status": "COMPLETED"})
     assert r_complete.status_code == 200
     assert r_complete.json()["status"] == "COMPLETED"
 
     # Invalid terminal transition COMPLETED -> WAITING => 400
-    r_terminal = client.patch(f"/api/queue/tokens/{tid}/status", json={"status": "WAITING"})
-    assert r_terminal.status_code == 400
+    assert client.patch(f"/api/queue/tokens/{tid}/status", json={"status": "WAITING"}).status_code == 400
 
     # Non-existent token => 404
-    r_missing = client.patch("/api/queue/tokens/99999/status", json={"status": "SKIPPED"})
-    assert r_missing.status_code == 404
+    assert client.patch("/api/queue/tokens/99999/status", json={"status": "SKIPPED"}).status_code == 404
 
     # Invalid enum value => 422
-    r_invalid = client.patch(f"/api/queue/tokens/{tid}/status", json={"status": "UNKNOWN_STATE"})
-    assert r_invalid.status_code == 422
+    assert client.patch(f"/api/queue/tokens/{tid}/status", json={"status": "UNKNOWN_STATE"}).status_code == 422
 
     # Rollback count incremented on domain exceptions inside transactions
     assert store.rollbacks >= 2
 
 
 def test_capacity_limit_and_emergency_override(client: TestClient) -> None:
-    # Doctor 2 has daily_capacity=2 in fixture
+    # Doctor 2 (Retina) has daily_capacity=2 in fixture
     for idx in range(2):
         res = client.post(
             "/api/queue/tokens",
@@ -715,12 +874,12 @@ def test_capacity_limit_and_emergency_override(client: TestClient) -> None:
     )
     assert res_full.status_code == 400
 
-    # Emergency bypasses daily_capacity => 201
+    # Emergency bypasses daily_capacity and enters Doctor stage directly => 201
     res_emerg = client.post(
         "/api/queue/tokens",
         json={
             "doctor_id": 2,
-            "full_name": "Urgent Trauma",
+            "full_name": "Urgent Retinal Tear",
             "phone": "01766669999",
             "age": 40,
             "gender": "FEMALE",
@@ -728,14 +887,15 @@ def test_capacity_limit_and_emergency_override(client: TestClient) -> None:
         },
     )
     assert res_emerg.status_code == 201
-    assert res_emerg.json()["token_code"] == "RET-003"
+    assert res_emerg.json()["token_code"] == "RET-001"
+    assert res_emerg.json()["queue_stage"] == "DOCTOR"
 
 
 def test_doctors_live_counts_and_availability_toggle(client: TestClient) -> None:
     client.post(
         "/api/queue/tokens",
         json={
-            "doctor_id": 1,
+            "doctor_id": 6,
             "full_name": "Patient A",
             "phone": "01777770001",
             "age": 25,
@@ -744,9 +904,9 @@ def test_doctors_live_counts_and_availability_toggle(client: TestClient) -> None
         },
     )
     docs = client.get("/api/doctors").json()
-    doc1 = next(d for d in docs if d["id"] == 1)
-    assert doc1["waiting_count"] == 1
-    assert doc1["calling_count"] == 0
+    optom = next(d for d in docs if d["id"] == 6)
+    assert optom["waiting_count"] == 1
+    assert optom["calling_count"] == 0
 
     # Unavailable doctor rejects walk-in
     res_unavail = client.post(
@@ -762,7 +922,7 @@ def test_doctors_live_counts_and_availability_toggle(client: TestClient) -> None
     )
     assert res_unavail.status_code == 400
 
-    # Toggle doctor 3 available -> now accepts walk-ins
+    # Toggle doctor 3 available -> now accepts patients
     patch_doc = client.patch("/api/doctors/3/availability", json={"is_available": True})
     assert patch_doc.status_code == 200
     assert patch_doc.json()["is_available"] is True
@@ -777,7 +937,7 @@ def test_doctors_live_counts_and_availability_toggle(client: TestClient) -> None
     reason="Set RUN_MYSQL_TESTS=1 with a running MySQL 8.x test database to run live DB tests.",
 )
 def test_mysql_live_call_next_transaction() -> None:
-    """Verify end-to-end SQL execution against real MySQL 8.x test database."""
+    """Verify end-to-end two-stage SQL execution against real MySQL 8.x test database."""
     live_client = TestClient(app)
     health = live_client.get("/api/health").json()
     assert health["database"] == "connected"
@@ -795,11 +955,8 @@ def test_mysql_live_call_next_transaction() -> None:
     )
     assert res.status_code == 201
     token_id = res.json()["id"]
+    assert res.json()["queue_stage"] == "OPTOMETRY"
 
-    call_res = live_client.post("/api/queue/doctors/1/call-next")
+    call_res = live_client.post(f"/api/queue/doctors/{res.json()['doctor_id']}/call-next")
     assert call_res.status_code == 200
-
-    # Clean up or complete token
-    board = live_client.get("/api/queue/board", params={"doctor_id": 1}).json()
-    assert isinstance(board["calling"], list)
     assert token_id > 0

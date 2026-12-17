@@ -56,3 +56,22 @@ export function StatusBadge({ status }) {
     </span>
   );
 }
+
+export function StageBadge({ stage, dark = false }) {
+  const isOptom = stage === "OPTOMETRY";
+  return (
+    <span
+      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-bold tracking-wide ${
+        isOptom
+          ? dark
+            ? "border-violet-500/50 bg-violet-500/20 text-violet-200"
+            : "border-violet-200 bg-violet-50 text-violet-800"
+          : dark
+            ? "border-cyan-500/50 bg-cyan-500/20 text-cyan-200"
+            : "border-cyan-200 bg-cyan-50 text-cyan-800"
+      }`}
+    >
+      {isOptom ? "STAGE 1 · OPTOMETRY" : "STAGE 2 · DOCTOR"}
+    </span>
+  );
+}
