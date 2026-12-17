@@ -1,0 +1,25 @@
+[project]
+name = "opd-queue-backend"
+version = "0.1.0"
+description = "Hospital Appointment & OPD Queue Management System API (FastAPI + MySQL 8.x)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.168.1",
+    "mysql-connector-python>=26.10.0",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "python-dotenv>=1.2.4",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "mysql: live MySQL 8.x integration tests (enable with RUN_MYSQL_TESTS=1)",
+]
